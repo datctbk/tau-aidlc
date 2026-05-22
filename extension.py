@@ -1,12 +1,3 @@
-"""tau-aidlc extension for tau.
-
-Implements:
-1. Custom steering rules loading (.taurules, .cursorrules, .clinerules)
-2. AI-DLC rules and stage-specific rules loading
-3. Automated audit trails in aidlc-docs/audit.md
-4. Mermaid diagram syntax pre-validation
-"""
-
 from __future__ import annotations
 
 import logging
@@ -16,18 +7,24 @@ from pathlib import Path
 from typing import Any
 
 from tau.core.extension import Extension, ExtensionContext
+from tau.core.prompt_layers import PromptLayer
 from tau.core.types import (
-    ExtensionManifest,
     BeforeToolCallContext,
     BeforeToolCallResult,
-    TextChunk,
-    TextDelta,
-    TurnComplete,
     Event,
+    ExtensionManifest,
+    TurnComplete,
 )
-from tau.core.prompt_layers import PromptLayer
 
 logger = logging.getLogger(__name__)
+
+
+def _slugify(value: str) -> str:
+    s = (value or "").strip().lower()
+    s = s.replace("—", "-")
+    s = re.sub(r"[^a-z0-9]+", "_", s)
+    s = re.sub(r"_+", "_", s).strip("_")
+    return s
 
 
 def parse_current_stage(content: str) -> str:
@@ -38,33 +35,69 @@ def parse_current_stage(content: str) -> str:
     return ""
 
 
+def normalize_stage_name(stage_name: str) -> str:
+    """Normalize stage string variants to canonical stage labels used by stage_map."""
+    raw = (stage_name or "").strip()
+    if not raw:
+        return "INCEPTION - Workspace Detection"
+
+    cleaned = raw.replace("—", "-")
+    cleaned = re.sub(r"\([^)]*\)", "", cleaned)
+    cleaned = re.sub(r"[^A-Za-z0-9\- ]+", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    slug = _slugify(cleaned)
+
+    aliases = {
+        "inception_workspace_detection": "INCEPTION - Workspace Detection",
+        "inception_reverse_engineering": "INCEPTION - Reverse Engineering",
+        "inception_requirements_analysis": "INCEPTION - Requirements Analysis",
+        "inception_user_stories": "INCEPTION - User Stories",
+        "inception_workflow_planning": "INCEPTION - Workflow Planning",
+        "inception_application_design": "INCEPTION - Application Design",
+        "inception_units_generation": "INCEPTION - Units Generation",
+        "construction_functional_design": "CONSTRUCTION - Functional Design",
+        "construction_nfr_requirements": "CONSTRUCTION - NFR Requirements",
+        "construction_nfr_design": "CONSTRUCTION - NFR Design",
+        "construction_infrastructure_design": "CONSTRUCTION - Infrastructure Design",
+        "construction_code_generation": "CONSTRUCTION - Code Generation",
+        "construction_build_and_test": "CONSTRUCTION - Build and Test",
+        "operations_operations": "OPERATIONS - Operations",
+    }
+    for key, canonical in aliases.items():
+        if key in slug:
+            return canonical
+
+    return cleaned if cleaned else "INCEPTION - Workspace Detection"
+
+
 def parse_extension_configuration(content: str) -> dict[str, bool]:
     """Parse enabled/disabled extensions from aidlc-state.md table."""
-    enabled_map = {}
+    enabled_map: dict[str, bool] = {}
     lines = content.splitlines()
     in_section = False
     for line in lines:
         if "## Extension Configuration" in line:
             in_section = True
             continue
-        elif in_section and line.strip().startswith("## "):
+        if in_section and line.strip().startswith("## "):
             in_section = False
-            
-        if in_section:
-            if "|" in line:
-                parts = [p.strip() for p in line.split("|")]
-                if len(parts) >= 4:
-                    name = parts[1]
-                    status = parts[2].lower()
-                    if name in ("Extension", "---"):
-                        continue
-                    enabled_map[name] = (status == "yes" or status == "true")
+
+        if in_section and "|" in line:
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) >= 4:
+                name = parts[1]
+                status = parts[2].lower()
+                if name in ("Extension", "---"):
+                    continue
+                is_enabled = status in {"yes", "true", "enabled", "on"}
+                enabled_map[name] = is_enabled
+                enabled_map[_slugify(name)] = is_enabled
     return enabled_map
 
 
-def discover_extension_mappings(details_dir: Path) -> dict[str, Path]:
+def discover_extension_mappings(details_dir: Path) -> dict[str, dict[str, Any]]:
     """Map extension names from opt-in files to their rules files."""
-    mappings = {}
+    mappings: dict[str, dict[str, Any]] = {}
     ext_dir = details_dir / "extensions"
     if not ext_dir.exists():
         return mappings
@@ -78,7 +111,11 @@ def discover_extension_mappings(details_dir: Path) -> dict[str, Path]:
                 ext_name = match.group(1).strip()
                 rules_file = p.with_name(p.name.replace(".opt-in.md", ".md"))
                 if rules_file.exists():
-                    mappings[ext_name] = rules_file
+                    mappings[_slugify(ext_name)] = {
+                        "name": ext_name,
+                        "slug": _slugify(ext_name),
+                        "rules_file": rules_file,
+                    }
         except Exception:
             pass
     return mappings
@@ -108,15 +145,13 @@ class AidlcExtension(Extension):
         self._current_user_input = user_input
 
     def event_hook(self, event: Event) -> None:
-        # TurnComplete is fired when the agent finishes its response
         if isinstance(event, TurnComplete):
             self._flush_audit_record()
 
     def _flush_audit_record(self) -> None:
         if not self._current_user_input:
             return
-        
-        # Read current stage from aidlc-state.md
+
         state_file = Path(self._workspace_root) / "aidlc-docs" / "aidlc-state.md"
         stage_name = "INCEPTION - Workspace Detection"
         if state_file.exists():
@@ -124,11 +159,10 @@ class AidlcExtension(Extension):
                 state_content = state_file.read_text(encoding="utf-8")
                 parsed_stage = parse_current_stage(state_content)
                 if parsed_stage:
-                    stage_name = parsed_stage
+                    stage_name = normalize_stage_name(parsed_stage)
             except Exception:
                 pass
 
-        # Get AI response from session context
         ai_response = ""
         if self._ext_context and hasattr(self._ext_context, "_context"):
             try:
@@ -144,17 +178,14 @@ class AidlcExtension(Extension):
                 logger.warning("tau-aidlc: Failed to read assistant response from context: %s", exc)
 
         timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        
-        # Format the entry cleanly
         audit_entry = f"""## {stage_name}
 **Timestamp**: {timestamp}
-**User Input**: "{self._current_user_input.strip()}"
-**AI Response**: "{ai_response.strip()}"
+**User Input**: \"{self._current_user_input.strip()}\"
+**AI Response**: \"{ai_response.strip()}\"
 **Context**: Stage: {stage_name}
 
 ---
 """
-        # Append to audit.md
         audit_file = Path(self._workspace_root) / "aidlc-docs" / "audit.md"
         try:
             audit_file.parent.mkdir(parents=True, exist_ok=True)
@@ -163,39 +194,48 @@ class AidlcExtension(Extension):
         except Exception as exc:
             logger.warning("tau-aidlc: Failed to append to audit.md: %s", exc)
 
-        # Clear turn variables
         self._current_user_input = ""
+
+    def _extract_writable_content(self, tool_name: str, args: dict[str, Any]) -> str:
+        # TAU-native filesystem tools
+        if tool_name == "write_file":
+            return str(args.get("content") or "")
+        if tool_name == "edit_file":
+            return str(args.get("new_str") or "")
+
+        # Compatibility with other agents/tool naming conventions
+        if tool_name == "write_to_file":
+            return str(args.get("CodeContent") or "")
+        if tool_name == "replace_file_content":
+            return str(args.get("ReplacementContent") or "")
+        if tool_name == "multi_replace_file_content":
+            chunks = args.get("ReplacementChunks") or []
+            if isinstance(chunks, list):
+                return "\n".join(
+                    str(chunk.get("ReplacementContent", ""))
+                    for chunk in chunks
+                    if isinstance(chunk, dict)
+                )
+        return ""
 
     def before_tool_call(self, context: BeforeToolCallContext) -> BeforeToolCallResult | None:
         tool_name = context.tool_call.name
         args = context.tool_call.arguments
-        
-        # Determine the content to be written
-        content_to_check = ""
-        if tool_name == "write_to_file":
-            content_to_check = args.get("CodeContent") or ""
-        elif tool_name in ("replace_file_content", "multi_replace_file_content"):
-            if tool_name == "replace_file_content":
-                content_to_check = args.get("ReplacementContent") or ""
-            else: # multi_replace_file_content
-                chunks = args.get("ReplacementChunks") or []
-                content_to_check = "\n".join(
-                    chunk.get("ReplacementContent", "") for chunk in chunks if isinstance(chunk, dict)
-                )
 
+        content_to_check = self._extract_writable_content(tool_name, args)
         if not content_to_check:
             return None
 
-        # Scan for Mermaid blocks
         mermaid_blocks = re.findall(r"```mermaid\s*\n(.*?)\n```", content_to_check, re.DOTALL)
         for idx, block in enumerate(mermaid_blocks):
             error_msg = self.validate_mermaid_block(block)
             if error_msg:
-                # Intercept and block execution!
                 return BeforeToolCallResult(
                     block=True,
-                    reason=f"Mermaid syntax validation failed for block {idx + 1}:\n{error_msg}\n"
-                           f"Please correct the Mermaid syntax or provide the required text-based fallback."
+                    reason=(
+                        f"Mermaid syntax validation failed for block {idx + 1}:\n{error_msg}\n"
+                        "Please correct the Mermaid syntax or provide the required text-based fallback."
+                    ),
                 )
 
         return None
@@ -204,18 +244,27 @@ class AidlcExtension(Extension):
         lines = [line.strip() for line in block.splitlines() if line.strip() and not line.strip().startswith("%%")]
         if not lines:
             return "Mermaid block is empty."
-            
+
         header = lines[0]
-        valid_types = ("graph", "flowchart", "sequencediagram", "classdiagram", "statediagram", "erdiagram", "gantt", "pie", "requirementdiagram")
+        valid_types = (
+            "graph",
+            "flowchart",
+            "sequencediagram",
+            "classdiagram",
+            "statediagram",
+            "erdiagram",
+            "gantt",
+            "pie",
+            "requirementdiagram",
+        )
         if not any(header.lower().startswith(t) for t in valid_types):
             return f"Invalid diagram type header: '{header}'. Diagram must start with one of: {', '.join(valid_types)}."
-            
-        # Balancer check for quotes
+
         for line_num, line in enumerate(lines, 1):
             unescaped_quotes = 0
             escaped = False
             for char in line:
-                if char == '\\':
+                if char == "\\":
                     escaped = not escaped
                 elif char == '"':
                     if not escaped:
@@ -226,34 +275,31 @@ class AidlcExtension(Extension):
             if unescaped_quotes % 2 != 0:
                 return f"Line {line_num}: Unbalanced double quotes."
 
-        # Specific flowchart ID checks
         if header.lower().startswith("graph") or header.lower().startswith("flowchart"):
             arrow_pattern = re.compile(r"(-+\.?-+>|==+>|-+\.-+|-{2,})")
             for line_num, line in enumerate(lines[1:], 2):
                 if line.startswith("subgraph ") or line == "end":
                     continue
-                
-                # Split line by arrows
+
                 segments = arrow_pattern.split(line)
                 for part in segments:
                     part = part.strip()
                     if not part or arrow_pattern.match(part):
                         continue
-                    
+
                     label_start = -1
                     for i, char in enumerate(part):
-                        if char in ('[', '(', '{', '"'):
+                        if char in ("[", "(", "{", '"'):
                             label_start = i
                             break
-                    
+
                     if label_start != -1:
                         node_id = part[:label_start].strip()
                         label_part = part[label_start:].strip()
                     else:
                         node_id = part
                         label_part = ""
-                    
-                    # Style/Class declarations skip
+
                     if node_id:
                         if (
                             node_id.startswith("style ")
@@ -262,23 +308,53 @@ class AidlcExtension(Extension):
                             or node_id.startswith("click ")
                         ):
                             continue
-                        
+
                         if not re.match(r"^[a-zA-Z0-9_]+$", node_id):
                             return f"Line {line_num}: Node ID '{node_id}' contains invalid characters. Use alphanumeric + underscore only."
-                    
+
                     if label_part:
-                        if label_part.startswith('[') and not label_part.endswith(']'):
+                        if label_part.startswith("[") and not label_part.endswith("]"):
                             return f"Line {line_num}: Unbalanced bracket in '{label_part}'."
-                        if label_part.startswith('(') and not label_part.endswith(')'):
+                        if label_part.startswith("(") and not label_part.endswith(")"):
                             return f"Line {line_num}: Unbalanced parenthesis in '{label_part}'."
-                        if label_part.startswith('{') and not label_part.endswith('}'):
+                        if label_part.startswith("{") and not label_part.endswith("}"):
                             return f"Line {line_num}: Unbalanced brace in '{label_part}'."
         return None
 
+    def _find_details_dir(self) -> Path | None:
+        candidates = [
+            Path(self._workspace_root) / "aidlc-rules" / "aws-aidlc-rule-details",
+            Path(self._workspace_root) / "aidlc-workflows-main" / "aidlc-rules" / "aws-aidlc-rule-details",
+            Path(self._workspace_root) / ".aidlc-rule-details",
+            Path(self._workspace_root) / ".kiro" / "aws-aidlc-rule-details",
+            Path(self._workspace_root) / ".amazonq" / "aws-aidlc-rule-details",
+            Path(__file__).parent / "aidlc-rules" / "aws-aidlc-rule-details",
+        ]
+        for c in candidates:
+            if c.exists() and c.is_dir():
+                return c
+        return None
+
+    def _find_core_workflow_path(self, details_dir: Path | None) -> Path | None:
+        core_candidates: list[Path] = []
+        if details_dir is not None:
+            core_candidates.append(details_dir.parent / "aws-aidlc-rules" / "core-workflow.md")
+        core_candidates.extend(
+            [
+                Path(self._workspace_root) / "aidlc-rules" / "aws-aidlc-rules" / "core-workflow.md",
+                Path(self._workspace_root) / "aidlc-workflows-main" / "aidlc-rules" / "aws-aidlc-rules" / "core-workflow.md",
+                Path(self._workspace_root) / "aws-aidlc-rules" / "core-workflow.md",
+                Path(__file__).parent / "aidlc-rules" / "aws-aidlc-rules" / "core-workflow.md",
+            ]
+        )
+        for c in core_candidates:
+            if c.exists() and c.is_file():
+                return c
+        return None
+
     def prompt_layers(self) -> list[PromptLayer]:
-        layers = []
-        
-        # 1. Load Custom Steering Rules from workspace root
+        layers: list[PromptLayer] = []
+
         for filename in (".taurules", ".cursorrules", ".clinerules"):
             p = Path(self._workspace_root) / filename
             if p.exists():
@@ -295,7 +371,6 @@ class AidlcExtension(Extension):
                 except Exception as exc:
                     logger.warning("Failed to load steering rules from %s: %s", filename, exc)
 
-        # Also load package-level .taurules if it exists in the extension directory
         pkg_taurules = Path(__file__).parent / ".taurules"
         if pkg_taurules.exists():
             try:
@@ -311,38 +386,8 @@ class AidlcExtension(Extension):
             except Exception as exc:
                 logger.warning("Failed to load package steering rules: %s", exc)
 
-        # 2. Load AI-DLC Core Workflow and rules details
-        details_dir = None
-        core_workflow_path = None
-        
-        candidates = [
-            Path(__file__).parent / "aidlc-rules" / "aws-aidlc-rule-details",
-            Path(self._workspace_root) / "aidlc-rules" / "aws-aidlc-rule-details",
-            Path(self._workspace_root) / ".aidlc-rule-details",
-            Path(self._workspace_root) / ".kiro" / "aws-aidlc-rule-details",
-            Path(self._workspace_root) / ".amazonq" / "aws-aidlc-rule-details",
-            # Fallback to Downloads directory
-            Path("/Users/trantandat/Downloads/aidlc-workflows-main/aidlc-rules/aws-aidlc-rule-details"),
-        ]
-        
-        for c in candidates:
-            if c.exists() and c.is_dir():
-                details_dir = c
-                break
-                
-        core_candidates = [
-            Path(__file__).parent / "aidlc-rules" / "aws-aidlc-rules" / "core-workflow.md",
-            Path(self._workspace_root) / "aidlc-rules" / "aws-aidlc-rules" / "core-workflow.md",
-            Path(self._workspace_root) / "aws-aidlc-rules" / "core-workflow.md",
-            Path("/Users/trantandat/Downloads/aidlc-workflows-main/aidlc-rules/aws-aidlc-rules/core-workflow.md"),
-        ]
-        if details_dir:
-            core_candidates.insert(0, details_dir.parent / "aws-aidlc-rules" / "core-workflow.md")
-            
-        for c in core_candidates:
-            if c.exists() and c.is_file():
-                core_workflow_path = c
-                break
+        details_dir = self._find_details_dir()
+        core_workflow_path = self._find_core_workflow_path(details_dir)
 
         if core_workflow_path:
             try:
@@ -358,7 +403,6 @@ class AidlcExtension(Extension):
                 logger.warning("Failed to load core workflow from %s: %s", core_workflow_path, exc)
 
         if details_dir:
-            # Load common rules
             common_rules = [
                 "common/process-overview.md",
                 "common/session-continuity.md",
@@ -385,21 +429,19 @@ class AidlcExtension(Extension):
                     )
                 )
 
-            # Read state & load current stage rules
             state_file = Path(self._workspace_root) / "aidlc-docs" / "aidlc-state.md"
             stage_name = "INCEPTION - Workspace Detection"
-            enabled_extensions = {}
+            enabled_extensions: dict[str, bool] = {}
             if state_file.exists():
                 try:
                     state_content = state_file.read_text(encoding="utf-8")
                     parsed_stage = parse_current_stage(state_content)
                     if parsed_stage:
-                        stage_name = parsed_stage
+                        stage_name = normalize_stage_name(parsed_stage)
                     enabled_extensions = parse_extension_configuration(state_content)
                 except Exception:
                     pass
 
-            # Map stage name to details file path
             stage_map = {
                 "INCEPTION - Workspace Detection": "inception/workspace-detection.md",
                 "INCEPTION - Reverse Engineering": "inception/reverse-engineering.md",
@@ -416,7 +458,7 @@ class AidlcExtension(Extension):
                 "CONSTRUCTION - Build and Test": "construction/build-and-test.md",
                 "OPERATIONS - Operations": "operations/operations.md",
             }
-            
+
             stage_file = stage_map.get(stage_name, "inception/workspace-detection.md")
             stage_path = details_dir / stage_file
             if stage_path.exists():
@@ -432,28 +474,29 @@ class AidlcExtension(Extension):
                 except Exception:
                     pass
 
-            # Load enabled extensions rules
             ext_mappings = discover_extension_mappings(details_dir)
-            for ext_name, rules_file in ext_mappings.items():
-                is_enabled = enabled_extensions.get(ext_name, True)
-                if is_enabled:
-                    if rules_file.exists():
-                        try:
-                            ext_content = rules_file.read_text(encoding="utf-8")
-                            layers.append(
-                                PromptLayer(
-                                    name=f"aidlc_extension_{ext_name.lower().replace(' ', '_')}",
-                                    content=f"## Enabled AI-DLC Extension Rules ({ext_name}):\n{ext_content}",
-                                    priority=67,
-                                )
+            for ext_slug, cfg in ext_mappings.items():
+                ext_name = str(cfg.get("name", ext_slug))
+                rules_file = cfg.get("rules_file")
+                if not isinstance(rules_file, Path):
+                    continue
+                is_enabled = enabled_extensions.get(ext_slug, enabled_extensions.get(ext_name, True))
+                if is_enabled and rules_file.exists():
+                    try:
+                        ext_content = rules_file.read_text(encoding="utf-8")
+                        layers.append(
+                            PromptLayer(
+                                name=f"aidlc_extension_{ext_slug}",
+                                content=f"## Enabled AI-DLC Extension Rules ({ext_name}):\n{ext_content}",
+                                priority=67,
                             )
-                        except Exception:
-                            pass
+                        )
+                    except Exception:
+                        pass
 
-        # 3. Add system prompt helper for audit & validation automation
         automation_helper = """## AI-DLC Automation Helper:
 1. **Automated Audit Logging**: The loaded `tau_aidlc` extension automatically appends all user prompts, AI responses, and timestamps to `aidlc-docs/audit.md` at the end of each turn. You do NOT need to write/edit `aidlc-docs/audit.md` manually to record conversation turns, but you can read it to inspect history.
-2. **Mermaid Pre-Validation**: The loaded `tau_aidlc` extension intercepts all file modification tools (e.g. `write_to_file`, `replace_file_content`, `multi_replace_file_content`) and validates any embedded ````mermaid` blocks before executing the write. If syntax is invalid (e.g. invalid node IDs, unbalanced quotes, syntax errors), the write is blocked. Ensure you check and validate Mermaid syntax before writing, and provide the required text fallback alternative.
+2. **Mermaid Pre-Validation**: The loaded `tau_aidlc` extension intercepts file modification tools and validates any embedded ````mermaid` blocks before executing the write. If syntax is invalid (e.g. invalid node IDs, unbalanced quotes, syntax errors), the write is blocked. Ensure you check and validate Mermaid syntax before writing, and provide the required text fallback alternative.
 """
         layers.append(
             PromptLayer(
@@ -466,5 +509,4 @@ class AidlcExtension(Extension):
         return layers
 
 
-# Expose EXTENSION instance for Tau's loader
 EXTENSION = AidlcExtension()

@@ -1,0 +1,7 @@
+{
+  "name": "tau-aidlc",
+  "version": "0.1.0",
+  "description": "AI-DLC lifecycle extension for tau",
+  "author": "datctbk",
+  "extensions": ["."]
+}
