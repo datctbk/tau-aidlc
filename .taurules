@@ -1,0 +1,5 @@
+# tau-aidlc Steering Rules
+
+- Luôn kiểm tra tính đồng bộ giữa tài liệu yêu cầu, thiết kế, danh sách task và stage hiện tại ghi nhận tại `aidlc-docs/aidlc-state.md`.
+- Đảm bảo mọi file chứa sơ đồ Mermaid đều có phần mô tả thay thế bằng chữ (text-based fallback alternative).
+- Không tự ghi nhật ký hội thoại vào `aidlc-docs/audit.md` thủ công, vì extension `tau_aidlc` sẽ tự động ghi nhận nhật ký hội thoại ở cuối mỗi lượt.
