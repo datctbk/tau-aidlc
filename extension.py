@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +18,11 @@ from tau.core.types import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _aidlc_enabled() -> bool:
+    raw = os.getenv("TAU_AIDLC_ENABLED", "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
 
 
 def _slugify(value: str) -> str:
@@ -142,9 +148,14 @@ class AidlcExtension(Extension):
         logger.info("tau-aidlc extension loaded successfully for workspace: %s", self._workspace_root)
 
     def before_turn(self, user_input: str) -> None:
+        if not _aidlc_enabled():
+            self._current_user_input = ""
+            return
         self._current_user_input = user_input
 
     def event_hook(self, event: Event) -> None:
+        if not _aidlc_enabled():
+            return
         if isinstance(event, TurnComplete):
             self._flush_audit_record()
 
@@ -219,6 +230,8 @@ class AidlcExtension(Extension):
         return ""
 
     def before_tool_call(self, context: BeforeToolCallContext) -> BeforeToolCallResult | None:
+        if not _aidlc_enabled():
+            return None
         tool_name = context.tool_call.name
         args = context.tool_call.arguments
 
@@ -353,6 +366,8 @@ class AidlcExtension(Extension):
         return None
 
     def prompt_layers(self) -> list[PromptLayer]:
+        if not _aidlc_enabled():
+            return []
         layers: list[PromptLayer] = []
 
         for filename in (".taurules", ".cursorrules", ".clinerules"):
