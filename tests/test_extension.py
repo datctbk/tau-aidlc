@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
+
+os.environ["TAU_AIDLC_ENABLED"] = "true"
+
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -142,3 +146,50 @@ def test_event_hook_writes_audit(tmp_path: Path):
     text = audit.read_text(encoding="utf-8")
     assert "hello" in text
     assert "Done" in text
+
+
+def test_validate_mermaid_block_advanced_syntax():
+    ext = AidlcExtension()
+
+    # 1. Flowchart with direction
+    block1 = '```mermaid\nflowchart TD\n    direction LR\n    A --> B\n```'
+    ctx1 = MagicMock()
+    ctx1.tool_call.name = "write_file"
+    ctx1.tool_call.arguments = {"path": "x.md", "content": block1}
+    assert ext.before_tool_call(ctx1) is None
+
+    # 2. Flowchart with inline label on arrow
+    block2 = '```mermaid\nflowchart TD\n    A -->|label| B\n```'
+    ctx2 = MagicMock()
+    ctx2.tool_call.name = "write_file"
+    ctx2.tool_call.arguments = {"path": "x.md", "content": block2}
+    assert ext.before_tool_call(ctx2) is None
+
+    # 3. Flowchart with multi-word inline text link
+    block3 = '```mermaid\nflowchart TD\n    A -- some text --> B\n```'
+    ctx3 = MagicMock()
+    ctx3.tool_call.name = "write_file"
+    ctx3.tool_call.arguments = {"path": "x.md", "content": block3}
+    assert ext.before_tool_call(ctx3) is None
+
+    # 4. Flowchart with linkStyle
+    block4 = '```mermaid\nflowchart TD\n    A --> B\n    linkStyle 0 stroke:#ff3,stroke-width:4px\n```'
+    ctx4 = MagicMock()
+    ctx4.tool_call.name = "write_file"
+    ctx4.tool_call.arguments = {"path": "x.md", "content": block4}
+    assert ext.before_tool_call(ctx4) is None
+
+    # 5. Flowchart with subgraph and direction
+    block5 = '```mermaid\nflowchart TD\n    subgraph one\n    direction TB\n    A --> B\n    end\n```'
+    ctx5 = MagicMock()
+    ctx5.tool_call.name = "write_file"
+    ctx5.tool_call.arguments = {"path": "x.md", "content": block5}
+    assert ext.before_tool_call(ctx5) is None
+
+    # 6. Flowchart with inline comment
+    block6 = '```mermaid\nflowchart TD\n    A --> B %% some comment here\n```'
+    ctx6 = MagicMock()
+    ctx6.tool_call.name = "write_file"
+    ctx6.tool_call.arguments = {"path": "x.md", "content": block6}
+    assert ext.before_tool_call(ctx6) is None
+

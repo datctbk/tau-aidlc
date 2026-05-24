@@ -15,6 +15,7 @@ from tau.core.types import (
     Event,
     ExtensionManifest,
     TurnComplete,
+    TokenUsage,
 )
 
 logger = logging.getLogger(__name__)
@@ -291,8 +292,23 @@ class AidlcExtension(Extension):
         if header.lower().startswith("graph") or header.lower().startswith("flowchart"):
             arrow_pattern = re.compile(r"(-+\.?-+>|==+>|-+\.-+|-{2,})")
             for line_num, line in enumerate(lines[1:], 2):
-                if line.startswith("subgraph ") or line == "end":
+                # Remove inline comments
+                if "%%" in line:
+                    line = line.split("%%")[0].strip()
+                if not line:
                     continue
+
+                line_lower = line.lower()
+                if line_lower.startswith("subgraph") or line_lower == "end" or line_lower.startswith("end "):
+                    continue
+
+                # Strip link text like: -- label -->, -- label ---, == label ==>, -. label .->
+                line = re.sub(r"--\s*[^-]+\s*-->", "-->", line)
+                line = re.sub(r"--\s*[^-]+\s*---", "---", line)
+                line = re.sub(r"==\s*[^=]+\s*==>", "==>", line)
+                line = re.sub(r"-\.\s*[^.]+\s*\.->", "-.->", line)
+                # Also strip inline arrow labels like |label|
+                line = re.sub(r"\|[^|]*\|", " ", line)
 
                 segments = arrow_pattern.split(line)
                 for part in segments:
@@ -314,11 +330,14 @@ class AidlcExtension(Extension):
                         label_part = ""
 
                     if node_id:
+                        node_id_lower = node_id.lower()
                         if (
-                            node_id.startswith("style ")
-                            or node_id.startswith("classDef ")
-                            or node_id.startswith("class ")
-                            or node_id.startswith("click ")
+                            node_id_lower.startswith("style ")
+                            or node_id_lower.startswith("classdef ")
+                            or node_id_lower.startswith("class ")
+                            or node_id_lower.startswith("click ")
+                            or node_id_lower.startswith("direction ")
+                            or node_id_lower.startswith("linkstyle ")
                         ):
                             continue
 
